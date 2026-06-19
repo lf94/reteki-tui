@@ -1,4 +1,4 @@
-use crate::protocol::edn::Edn;
+use crate::protocol::edn::{Edn, parse as parse_edn};
 use crate::protocol::reteki::RetekiHttp;
 use crate::protocol::sente::{SenteClient, SenteEvent, ServerEvent};
 use crate::state::{
@@ -8,7 +8,7 @@ use crate::state::{
 };
 use crate::ui::{TerminalSession, draw, move_game_focus, move_selected_card_within_section};
 use anyhow::{Result, anyhow};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Map, Value, json};
 use std::{
     process::Command,
@@ -49,6 +49,9 @@ pub async fn run(
             let Event::Key(key) = event::read()? else {
                 continue;
             };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
             if handle_key(&mut model, client.as_ref(), http.as_mut(), key).await? {
                 break;
             }
@@ -202,6 +205,19 @@ async fn handle_key(
         model.help_scroll = model.help_scroll.wrapping_add(1);
         return Ok(false);
     }
+    if model.active_game_selected() {
+        match key.code {
+            KeyCode::PageUp => {
+                model.log_scroll = model.log_scroll.saturating_add(1);
+                return Ok(false);
+            }
+            KeyCode::PageDown => {
+                model.log_scroll = model.log_scroll.saturating_sub(1);
+                return Ok(false);
+            }
+            _ => {}
+        }
+    }
 
     if deck_editor_active(model) {
         if (key.code == KeyCode::Tab && !deck_editor_tab_completes(model)) || is_back_tab(key) {
@@ -225,6 +241,8 @@ async fn handle_key(
             move_game_focus(model, if is_back_tab(key) { -1 } else { 1 });
         } else {
             model.input_active = false;
+            model.typing_sent = false;
+            model.manual_action_active = false;
             model.focus = if is_back_tab(key) {
                 model.focus.previous()
             } else {
@@ -318,6 +336,13 @@ async fn handle_key(
         }
         KeyCode::Char('i') if model.current_gameid().is_some() => {
             model.input_active = true;
+            model.manual_action_active = false;
+        }
+        KeyCode::Char('!') if model.game.is_some() => {
+            model.input_active = true;
+            model.manual_action_active = true;
+            model.chat_input.clear();
+            model.status = "manual action: command [args]".to_string();
         }
         KeyCode::Char('n') => {
             if let Some(client) = client {
@@ -1466,9 +1491,15 @@ async fn handle_input_key(
     match key.code {
         KeyCode::Esc => {
             model.input_active = false;
+            model.typing_sent = false;
+            model.manual_action_active = false;
         }
         KeyCode::Enter => {
-            send_chat_input(model, client).await?;
+            if model.manual_action_active {
+                send_manual_action_input(model, client).await?;
+            } else {
+                send_chat_input(model, client).await?;
+            }
         }
         KeyCode::Backspace => {
             model.chat_input.pop();
@@ -1477,6 +1508,9 @@ async fn handle_input_key(
             model.chat_input.clear();
         }
         KeyCode::Char(ch) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+            if !model.manual_action_active && model.chat_input.is_empty() {
+                send_typing_once(model, client).await?;
+            }
             model.chat_input.push(ch);
         }
         _ => {}
@@ -1484,10 +1518,71 @@ async fn handle_input_key(
     Ok(())
 }
 
+async fn send_typing_once(model: &mut Model, client: Option<&SenteClient>) -> Result<()> {
+    if model.typing_sent || model.game.is_none() {
+        return Ok(());
+    }
+    let (Some(client), Some(gameid)) = (client, model.current_gameid()) else {
+        return Ok(());
+    };
+
+    client
+        .send("netrunner/typing", Some(gameid_str_payload(&gameid)))
+        .await?;
+    model.typing_sent = true;
+    Ok(())
+}
+
+async fn send_manual_action_input(model: &mut Model, client: Option<&SenteClient>) -> Result<()> {
+    let input = model.chat_input.trim().to_string();
+    if input.is_empty() {
+        model.chat_input.clear();
+        model.manual_action_active = false;
+        return Ok(());
+    }
+
+    let Some((command, args)) = parse_manual_action(&input) else {
+        model.status = "manual action needs a command".to_string();
+        return Ok(());
+    };
+
+    send_action(model, client, &command, args).await?;
+    model.chat_input.clear();
+    model.input_active = false;
+    model.manual_action_active = false;
+    model.status = format!("sent manual {command}");
+    Ok(())
+}
+
+fn parse_manual_action(input: &str) -> Option<(String, Option<Edn>)> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+
+    let (command, rest) = input
+        .split_once(char::is_whitespace)
+        .map(|(command, rest)| (command, rest.trim()))
+        .unwrap_or((input, ""));
+    if rest.is_empty() {
+        return Some((command.to_string(), None));
+    }
+
+    let args = parse_edn(rest).unwrap_or_else(|_| {
+        Edn::Vector(
+            rest.split_whitespace()
+                .map(|token| parse_edn(token).unwrap_or_else(|_| Edn::string(token)))
+                .collect(),
+        )
+    });
+    Some((command.to_string(), Some(args)))
+}
+
 async fn send_chat_input(model: &mut Model, client: Option<&SenteClient>) -> Result<()> {
     let msg = model.chat_input.trim().to_string();
     if msg.is_empty() {
         model.chat_input.clear();
+        model.typing_sent = false;
         return Ok(());
     }
 
@@ -1511,6 +1606,7 @@ async fn send_chat_input(model: &mut Model, client: Option<&SenteClient>) -> Res
     }
 
     model.chat_input.clear();
+    model.typing_sent = false;
     model.status = "sent chat".to_string();
     Ok(())
 }

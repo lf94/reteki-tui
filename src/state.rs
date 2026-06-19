@@ -50,6 +50,8 @@ pub enum DeckPickerKind {
 pub struct Model {
     pub status: String,
     pub input_active: bool,
+    pub typing_sent: bool,
+    pub manual_action_active: bool,
     pub chat_input: String,
     pub user: Option<Value>,
     pub card_definitions: Vec<Value>,
@@ -65,7 +67,9 @@ pub struct Model {
     pub last_diff: Option<Value>,
     pub selected_section: usize,
     pub selected_card: usize,
+    pub selected_cards_by_section: Vec<usize>,
     pub help_scroll: usize,
+    pub log_scroll: usize,
     pub focus: Focus,
     pub connected: bool,
 }
@@ -75,6 +79,8 @@ impl Model {
         Self {
             status: "starting".to_string(),
             input_active: false,
+            typing_sent: false,
+            manual_action_active: false,
             chat_input: String::new(),
             user: None,
             card_definitions: Vec::new(),
@@ -90,7 +96,9 @@ impl Model {
             last_diff: None,
             selected_section: 0,
             selected_card: 0,
+            selected_cards_by_section: Vec::new(),
             help_scroll: 0,
+            log_scroll: 0,
             focus: Focus::Lobby,
             connected: false,
         }
@@ -299,6 +307,7 @@ impl Model {
         self.game = None;
         self.selected_section = 0;
         self.selected_card = 0;
+        self.selected_cards_by_section.clear();
     }
 
     pub fn apply_lobby_select(&mut self, data: Option<Edn>) -> anyhow::Result<()> {

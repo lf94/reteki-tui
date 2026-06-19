@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use serde_json::Value;
 use std::{
@@ -314,7 +314,10 @@ fn selected_card_actions(model: &Model, game: &Value, label_limit: usize) -> Vec
             .collect();
     };
 
-    card_ability_labels(selected.card)
+    selected
+        .card
+        .map(card_ability_labels)
+        .unwrap_or_default()
         .into_iter()
         .map(|ability| note(format!("card: {}", truncate_text(&ability, label_limit))))
         .collect()
@@ -551,6 +554,7 @@ fn render_compact_game(frame: &mut Frame, area: Rect, game: &Value) {
         None,
         usize::MAX,
         usize::MAX,
+        area.width,
     ));
     lines.extend(side_summary_lines(
         game,
@@ -559,9 +563,10 @@ fn render_compact_game(frame: &mut Frame, area: Rect, game: &Value) {
         None,
         usize::MAX,
         usize::MAX,
+        area.width,
     ));
     lines.extend(prompt_lines(game));
-    lines.extend(log_lines(game, 6));
+    lines.extend(log_lines(game, 6, 0));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
@@ -618,10 +623,15 @@ fn render_board_stack(frame: &mut Frame, area: Rect, game: &Value, focus: BoardF
     let run_height = 3;
     let (top_side, bottom_side) = side_order(game);
     let mut counters = BoardCounters::default();
+    let (top_height, bottom_height) = if top_side == "corp" {
+        (52, 48)
+    } else {
+        (48, 52)
+    };
     let chunks = Layout::vertical([
-        Constraint::Percentage(45),
+        Constraint::Percentage(top_height),
         Constraint::Length(run_height),
-        Constraint::Percentage(55),
+        Constraint::Percentage(bottom_height),
     ])
     .split(area);
 
@@ -702,6 +712,7 @@ fn render_corp_board(
         identity_section,
         focus.section,
         focus.card,
+        area.width,
     );
     let summary_height = (summary_lines.len() as u16).min(area.height);
     let chunks =
@@ -750,7 +761,7 @@ fn render_corp_sections(
     };
 
     if let Some(scored_section) = scored_section {
-        render_card_group(
+        render_card_group_block(
             frame,
             scored_area,
             &sections.scored,
@@ -761,7 +772,7 @@ fn render_corp_sections(
     render_corp_server_columns(frame, server_area, &sections.servers, counters, focus);
     if !top_side {
         let scored_section = counters.take_section();
-        render_card_group(
+        render_card_group_block(
             frame,
             scored_area,
             &sections.scored,
@@ -772,13 +783,13 @@ fn render_corp_sections(
 }
 
 fn scored_group_height(group: &CardGroup<'_>, area: Rect) -> u16 {
-    if area.height <= 1 {
+    if area.height <= 2 {
         return area.height;
     }
     let wanted = if group.cards.is_empty() {
-        2
+        3
     } else {
-        (group.cards.len() as u16 + 1).min(4)
+        (group.cards.len() as u16 + 2).min(5)
     };
     wanted.min(area.height.saturating_sub(1))
 }
@@ -870,10 +881,16 @@ fn render_server_column(
         return;
     }
 
+    frame.render_widget(Clear, area);
+
     let style = selected_style(section_selected);
     let block = Block::default()
         .title(Span::styled(
-            section_title(&column.label, section_selected),
+            section_title(
+                &column.label,
+                section_selected,
+                card_position_in_groups(&column.groups, selected_card),
+            ),
             style,
         ))
         .border_style(style)
@@ -885,6 +902,7 @@ fn render_server_column(
     }
 
     let mut lines = Vec::new();
+    let mut rendered_group = false;
     for group in &column.groups {
         if matches!(group.visibility, CardGroupVisibility::WhenSelected)
             && !section_selected
@@ -892,11 +910,18 @@ fn render_server_column(
         {
             continue;
         }
+        if rendered_group {
+            if lines.len() >= inner.height as usize {
+                break;
+            }
+            lines.push(server_group_separator(inner.width as usize));
+        }
         let group_area = Rect {
             height: inner.height.saturating_sub(lines.len() as u16),
             ..inner
         };
         lines.extend(card_group_body_lines(group, group_area, selected_card));
+        rendered_group = true;
         if lines.len() >= inner.height as usize {
             break;
         }
@@ -907,20 +932,8 @@ fn render_server_column(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_card_group(
-    frame: &mut Frame,
-    area: Rect,
-    group: &CardGroup<'_>,
-    selected_card: usize,
-    section_selected: bool,
-) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-
-    let mut lines = Vec::new();
-    append_card_group_lines(&mut lines, group, area, selected_card, section_selected);
-    frame.render_widget(Paragraph::new(lines), area);
+fn server_group_separator(width: usize) -> Line<'static> {
+    Line::from("─".repeat(width.max(1)))
 }
 
 fn render_runner_board(
@@ -944,6 +957,7 @@ fn render_runner_board(
         identity_section,
         focus.section,
         focus.card,
+        area.width,
     );
     let summary_height = (summary_lines.len() as u16).min(area.height);
     let chunks =
@@ -987,32 +1001,42 @@ fn render_runner_sections(
         .split(area)
     };
 
+    let left_chunks =
+        Layout::vertical([Constraint::Length(4), Constraint::Min(0)]).split(chunks[0]);
     let scored_section = counters.take_section();
     render_card_group_block(
         frame,
-        chunks[0],
+        left_chunks[0],
         &sections.scored,
         focus.card,
         scored_section == focus.section,
     );
+    let heap_section = counters.take_section();
+    render_card_group_block(
+        frame,
+        left_chunks[1],
+        &sections.heap,
+        focus.card,
+        heap_section == focus.section,
+    );
 
     let list_chunks =
         Layout::vertical([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)]).split(chunks[1]);
-    let archives_section = counters.take_section();
-    render_card_group_block(
-        frame,
-        list_chunks[0],
-        &sections.archives,
-        focus.card,
-        archives_section == focus.section,
-    );
     let grip_section = counters.take_section();
     render_card_group_block(
         frame,
-        list_chunks[1],
+        list_chunks[0],
         &sections.grip,
         focus.card,
         grip_section == focus.section,
+    );
+    let stack_section = counters.take_section();
+    render_card_group_block(
+        frame,
+        list_chunks[1],
+        &sections.stack,
+        focus.card,
+        stack_section == focus.section,
     );
     render_runner_rig_columns(frame, chunks[2], &sections.rows, counters, focus);
 }
@@ -1029,17 +1053,10 @@ fn render_runner_rig_columns(
     }
 
     let count = groups.len();
-    let ideal_width = (RUNNER_LIST_COLUMN_WIDTH as usize * count) + count.saturating_sub(1);
-    let constraints = if ideal_width <= area.width as usize {
-        (0..count)
-            .map(|_| Constraint::Length(RUNNER_LIST_COLUMN_WIDTH))
-            .collect::<Vec<_>>()
-    } else {
-        (0..count)
-            .map(|_| Constraint::Ratio(1, count as u32))
-            .collect::<Vec<_>>()
-    };
-    let chunks = Layout::horizontal(constraints).spacing(1).split(area);
+    let constraints = (0..count)
+        .map(|_| Constraint::Ratio(1, count as u32))
+        .collect::<Vec<_>>();
+    let chunks = Layout::vertical(constraints).split(area);
     for (group, chunk) in groups.iter().zip(chunks.iter()) {
         let section_index = counters.take_section();
         render_card_group_block(
@@ -1066,7 +1083,11 @@ fn render_card_group_block(
     let style = selected_style(section_selected);
     let block = Block::default()
         .title(Span::styled(
-            section_title(&group.label, section_selected),
+            section_title(
+                &group.label,
+                section_selected,
+                card_position_in_group(group, selected_card),
+            ),
             style,
         ))
         .border_style(style)
@@ -1089,12 +1110,40 @@ fn selected_style(selected: bool) -> Style {
     }
 }
 
-fn section_title(label: &str, selected: bool) -> String {
+fn section_title(label: &str, selected: bool, position: Option<usize>) -> String {
+    let label = if let Some(position) = position {
+        format!("{label} ({position})")
+    } else {
+        label.to_string()
+    };
     if selected {
         format!("> {label}")
     } else {
-        label.to_string()
+        label
     }
+}
+
+fn card_position_in_group(group: &CardGroup<'_>, selected_card: usize) -> Option<usize> {
+    group
+        .cards
+        .iter()
+        .position(|card| card.index == selected_card)
+        .map(|position| position + 1)
+}
+
+fn card_count_in_group(group: &CardGroup<'_>) -> usize {
+    group.hidden_count + group.cards.len()
+}
+
+fn card_position_in_groups(groups: &[CardGroup<'_>], selected_card: usize) -> Option<usize> {
+    let mut offset = 0;
+    for group in groups {
+        if let Some(position) = card_position_in_group(group, selected_card) {
+            return Some(offset + position);
+        }
+        offset += card_count_in_group(group);
+    }
+    None
 }
 
 fn card_group_body_lines(
@@ -1103,7 +1152,21 @@ fn card_group_body_lines(
     selected_card: usize,
 ) -> Vec<Line<'static>> {
     match group.layout {
+        CardLayout::Archives => archive_card_lines(
+            &group.cards,
+            area.width as usize,
+            area.height as usize,
+            selected_card,
+            &group.empty,
+        ),
         CardLayout::Grid => card_tile_grid_lines(
+            &group.cards,
+            area.width as usize,
+            area.height as usize,
+            selected_card,
+            &group.empty,
+        ),
+        CardLayout::HiddenHand => hidden_hand_lines(
             &group.cards,
             area.width as usize,
             area.height as usize,
@@ -1145,6 +1208,7 @@ fn side_board_lines(
         identity_section,
         focus.section,
         focus.card,
+        area.width,
     );
     lines.push(Line::from(""));
     for group in side_card_groups(game, side, top_side, &mut counters.card) {
@@ -1181,7 +1245,11 @@ fn append_card_group_lines(
     }
     let style = selected_style(section_selected);
     lines.push(Line::from(Span::styled(
-        section_title(&group.label, section_selected),
+        section_title(
+            &group.label,
+            section_selected,
+            card_position_in_group(group, selected_card),
+        ),
         style,
     )));
     let remaining = (area.height as usize).saturating_sub(lines.len());
@@ -1189,7 +1257,21 @@ fn append_card_group_lines(
         return;
     }
     lines.extend(match group.layout {
+        CardLayout::Archives => archive_card_lines(
+            &group.cards,
+            area.width as usize,
+            remaining,
+            selected_card,
+            &group.empty,
+        ),
         CardLayout::Grid => card_tile_grid_lines(
+            &group.cards,
+            area.width as usize,
+            remaining,
+            selected_card,
+            &group.empty,
+        ),
+        CardLayout::HiddenHand => hidden_hand_lines(
             &group.cards,
             area.width as usize,
             remaining,
@@ -1221,33 +1303,154 @@ fn side_summary_lines(
     identity_section: Option<usize>,
     selected_section: usize,
     selected_card: usize,
+    width: u16,
 ) -> Vec<Line<'static>> {
     let credit = field_i64(Some(game), &[side, "credit"]).unwrap_or(0);
     let click = field_i64(Some(game), &[side, "click"]).unwrap_or(0);
     let points = field_i64(Some(game), &[side, "agenda-point"]).unwrap_or(0);
-    let deck = zone_count(game, side, "deck", "deck-count");
-    let discard = array_len(Some(game), &[side, "discard"]);
     let selected = identity.is_some_and(|identity| identity.index == selected_card)
         && identity_section == Some(selected_section);
     let marker = if selected { "> " } else { "  " };
     let identity_style = selected_style(selected);
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::raw(marker),
-            Span::styled(identity_title(game, side), identity_style),
-        ]),
-        Line::from(format!("{click} clicks  {credit} credits  {points} agenda")),
+    let mut stats = vec![
+        format!("{click} clicks"),
+        credit_summary(game, side, credit),
+        format!("{points} agenda"),
     ];
-
     if side != "corp" {
-        let memory = field_i64(Some(game), &[side, "memory"])
-            .map(|memory| format!("  MU {memory}"))
-            .unwrap_or_default();
-        lines.push(Line::from(format!("Stack {deck}  Heap {discard}{memory}")));
+        if let Some(memory) = memory_summary(game, side) {
+            stats.push(memory);
+        }
+        stats.push(format!(
+            "link {}",
+            first_side_i64(game, side, &["link", "base-link"]).unwrap_or(0)
+        ));
+        stats.push(tag_summary(game, side));
+        stats.push(format!(
+            "brain {}",
+            first_side_i64(game, side, &["brain-damage", "core-damage"]).unwrap_or(0)
+        ));
+        if let Some(hand_size) = hand_size_summary(game, side) {
+            stats.push(hand_size);
+        }
+    } else {
+        stats.push(bad_publicity_summary(game, side));
+        if let Some(hand_size) = hand_size_summary(game, side) {
+            stats.push(hand_size);
+        }
+    }
+    let status = stats.join("  ");
+
+    vec![side_summary_line(
+        marker,
+        &identity_title(game, side),
+        identity_style,
+        &status,
+        width as usize,
+    )]
+}
+
+fn credit_summary(game: &Value, side: &str, credit: i64) -> String {
+    let run_credit = field_i64(Some(game), &[side, "run-credit"]).unwrap_or(0);
+    if run_credit > 0 {
+        format!("{credit} credits ({run_credit} run)")
+    } else {
+        format!("{credit} credits")
+    }
+}
+
+fn memory_summary(game: &Value, side: &str) -> Option<String> {
+    if let Some(memory) = field_i64(Some(game), &[side, "memory"]) {
+        return Some(format!("MU {memory}"));
     }
 
-    lines
+    let base = field_i64(Some(game), &[side, "memory", "base"])?;
+    let modifier = field_i64(Some(game), &[side, "memory", "mod"]).unwrap_or(0);
+    let used = field_i64(Some(game), &[side, "memory", "used"]).unwrap_or(0);
+    let max = base + modifier;
+    Some(format!("MU {}/{}", max - used, max))
+}
+
+fn tag_summary(game: &Value, side: &str) -> String {
+    if let Some(tags) = field_i64(Some(game), &[side, "tag"]) {
+        return format!("tag {tags}");
+    }
+
+    let base = field_i64(Some(game), &[side, "tag", "base"]).unwrap_or(0);
+    let additional = field_i64(Some(game), &[side, "tag", "additional"]).unwrap_or(0);
+    if additional > 0 {
+        format!("tag {base}+{additional}")
+    } else {
+        format!("tag {base}")
+    }
+}
+
+fn bad_publicity_summary(game: &Value, side: &str) -> String {
+    if let Some(bad_publicity) = field_i64(Some(game), &[side, "bad-publicity"]) {
+        return format!("bad pub {bad_publicity}");
+    }
+
+    let base = field_i64(Some(game), &[side, "bad-publicity", "base"]).unwrap_or(0);
+    let additional = field_i64(Some(game), &[side, "bad-publicity", "additional"]).unwrap_or(0);
+    if additional > 0 {
+        format!("bad pub {base}+{additional}")
+    } else {
+        format!("bad pub {base}")
+    }
+}
+
+fn hand_size_summary(game: &Value, side: &str) -> Option<String> {
+    if let Some(hand_size) = field_i64(Some(game), &[side, "hand-size"]) {
+        return Some(format!("hand {hand_size}"));
+    }
+
+    let base = field_i64(Some(game), &[side, "hand-size", "base"])?;
+    let modifier = field_i64(Some(game), &[side, "hand-size", "mod"]).unwrap_or(0);
+    Some(format!("hand {}", base + modifier))
+}
+
+fn first_side_i64(game: &Value, side: &str, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| field_i64(Some(game), &[side, key]))
+}
+
+fn side_summary_line(
+    marker: &str,
+    identity: &str,
+    identity_style: Style,
+    status: &str,
+    width: usize,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+
+    let right_padding = usize::from(width > 1);
+    let content_width = width.saturating_sub(right_padding);
+    let status = truncate_text(status, content_width);
+    let status_width = status.chars().count();
+    if status_width >= content_width {
+        return Line::from(vec![
+            Span::raw(status),
+            Span::raw(" ".repeat(right_padding)),
+        ]);
+    }
+
+    let right_width = content_width - status_width;
+    let marker_width = marker.chars().count();
+    let identity_width = right_width.saturating_sub(marker_width);
+    let identity = truncate_text(identity, identity_width);
+    let right_len = marker_width + identity.chars().count();
+    let spacing = " ".repeat(right_width.saturating_sub(right_len));
+
+    Line::from(vec![
+        Span::raw(status),
+        Span::raw(spacing),
+        Span::raw(marker.to_string()),
+        Span::styled(identity, identity_style),
+        Span::raw(" ".repeat(right_padding)),
+    ])
 }
 
 #[derive(Clone, Copy)]
@@ -1275,7 +1478,8 @@ struct BoardCard<'a> {
     index: usize,
     side: String,
     zone: String,
-    card: &'a Value,
+    card: Option<&'a Value>,
+    attachment_depth: usize,
 }
 
 struct BoardSection<'a> {
@@ -1286,7 +1490,9 @@ struct BoardSection<'a> {
 
 #[derive(Clone, Copy)]
 enum CardLayout {
+    Archives,
     Grid,
+    HiddenHand,
     List,
     Stack,
 }
@@ -1318,8 +1524,9 @@ struct CorpBoardSections<'a> {
 
 struct RunnerBoardSections<'a> {
     scored: CardGroup<'a>,
-    archives: CardGroup<'a>,
+    heap: CardGroup<'a>,
     grip: CardGroup<'a>,
+    stack: CardGroup<'a>,
     rows: Vec<CardGroup<'a>>,
 }
 
@@ -1337,7 +1544,7 @@ fn render_action_panel(
     if area.height < 10 {
         let mut lines = selected_detail_lines(selected_section, selected, model);
         lines.extend(prompt_lines(game));
-        lines.extend(log_lines(game, 4));
+        lines.extend(log_lines(game, 4, model.log_scroll));
         lines.push(input_line(model, area.width.saturating_sub(2) as usize));
         frame.render_widget(
             Paragraph::new(lines)
@@ -1409,38 +1616,41 @@ fn selected_card_in_section<'a>(
 }
 
 pub fn move_selected_card_section(model: &mut Model, delta: isize) {
+    remember_selected_card(model, model.selected_section);
     let Some(game) = model.game.as_ref() else {
         model.selected_section = 0;
         model.selected_card = 0;
+        model.selected_cards_by_section.clear();
         return;
     };
     let sections = board_sections(game);
     if sections.is_empty() {
         model.selected_section = 0;
         model.selected_card = 0;
+        model.selected_cards_by_section.clear();
         return;
     }
 
     let current = model.selected_section.min(sections.len().saturating_sub(1));
     let next = (current as isize + delta).rem_euclid(sections.len() as isize) as usize;
+    let next_card = remembered_or_first_card(model, &sections[next], next);
+    drop(sections);
     model.selected_section = next;
-    if let Some(card) = sections[next].cards.first() {
-        model.selected_card = card.index;
-    } else {
-        model.selected_card = usize::MAX;
-    }
+    model.selected_card = next_card;
 }
 
 pub fn move_selected_card_within_section(model: &mut Model, delta: isize) {
     let Some(game) = model.game.as_ref() else {
         model.selected_section = 0;
         model.selected_card = 0;
+        model.selected_cards_by_section.clear();
         return;
     };
     let sections = board_sections(game);
     if sections.is_empty() {
         model.selected_section = 0;
         model.selected_card = 0;
+        model.selected_cards_by_section.clear();
         return;
     }
 
@@ -1448,7 +1658,9 @@ pub fn move_selected_card_within_section(model: &mut Model, delta: isize) {
     model.selected_section = section_index;
     let section = &sections[section_index];
     if section.cards.is_empty() {
+        drop(sections);
         model.selected_card = usize::MAX;
+        remember_selected_card(model, section_index);
         return;
     }
 
@@ -1458,13 +1670,48 @@ pub fn move_selected_card_within_section(model: &mut Model, delta: isize) {
         .position(|card| card.index == model.selected_card)
         .unwrap_or(0);
     let next = (current as isize + delta).rem_euclid(section.cards.len() as isize) as usize;
-    model.selected_card = section.cards[next].index;
+    let next_card = section.cards[next].index;
+    drop(sections);
+    model.selected_card = next_card;
+    remember_selected_card(model, section_index);
+}
+
+fn remember_selected_card(model: &mut Model, section_index: usize) {
+    if model.selected_cards_by_section.len() <= section_index {
+        model
+            .selected_cards_by_section
+            .resize(section_index + 1, usize::MAX);
+    }
+    model.selected_cards_by_section[section_index] = model.selected_card;
+}
+
+fn remembered_or_first_card(
+    model: &Model,
+    section: &BoardSection<'_>,
+    section_index: usize,
+) -> usize {
+    let remembered = model
+        .selected_cards_by_section
+        .get(section_index)
+        .copied()
+        .unwrap_or(usize::MAX);
+    section
+        .cards
+        .iter()
+        .find(|card| card.index == remembered)
+        .or_else(|| section.cards.first())
+        .map(|card| card.index)
+        .unwrap_or(usize::MAX)
 }
 
 pub fn move_game_focus(model: &mut Model, delta: isize) {
     let Some(game) = model.game.as_ref() else {
         if model.current_gameid().is_some() {
             model.input_active = !model.input_active;
+            if !model.input_active {
+                model.typing_sent = false;
+                model.manual_action_active = false;
+            }
         }
         return;
     };
@@ -1472,6 +1719,10 @@ pub fn move_game_focus(model: &mut Model, delta: isize) {
     if sections.is_empty() {
         if model.current_gameid().is_some() {
             model.input_active = !model.input_active;
+            if !model.input_active {
+                model.typing_sent = false;
+                model.manual_action_active = false;
+            }
         }
         return;
     }
@@ -1483,12 +1734,11 @@ pub fn move_game_focus(model: &mut Model, delta: isize) {
             0
         };
         model.selected_section = section_index;
-        model.selected_card = sections[section_index]
-            .cards
-            .first()
-            .map(|card| card.index)
-            .unwrap_or(usize::MAX);
+        model.selected_card =
+            remembered_or_first_card(model, &sections[section_index], section_index);
         model.input_active = false;
+        model.typing_sent = false;
+        model.manual_action_active = false;
         return;
     }
 
@@ -1572,14 +1822,16 @@ fn runner_sections<'a>(
 ) -> Vec<BoardSection<'a>> {
     let RunnerBoardSections {
         scored,
-        archives,
+        heap,
         grip,
+        stack,
         rows,
     } = runner_board_sections(game, top_side, next_card);
     let mut sections = vec![
         section_from_group(scored),
-        section_from_group(archives),
+        section_from_group(heap),
         section_from_group(grip),
+        section_from_group(stack),
     ];
     sections.extend(rows.into_iter().map(section_from_group));
     sections
@@ -1629,13 +1881,15 @@ fn side_card_groups<'a>(
         "runner" => {
             let RunnerBoardSections {
                 scored,
-                archives,
+                heap,
                 grip,
+                stack,
                 rows,
             } = runner_board_sections(game, top_side, next_card);
             groups.push(scored);
-            groups.push(archives);
+            groups.push(heap);
             groups.push(grip);
+            groups.push(stack);
             groups.extend(rows);
         }
         _ => {}
@@ -1649,15 +1903,9 @@ fn runner_board_sections<'a>(
     _top_side: bool,
     next_card: &mut usize,
 ) -> RunnerBoardSections<'a> {
-    let archives = runner_zone_card_group(
-        game,
-        "Archives",
-        "empty",
-        &["runner", "discard"],
-        CardLayout::List,
-        next_card,
-    );
+    let heap = runner_heap_group(game, next_card);
     let grip = runner_grip_group(game, next_card);
+    let stack = runner_stack_group(game, next_card);
     let scored = runner_zone_card_group(
         game,
         &format!("Scored ({})", array_len(Some(game), &["runner", "scored"])),
@@ -1669,7 +1917,10 @@ fn runner_board_sections<'a>(
     let mut rows = vec![
         runner_zone_card_group(
             game,
-            "Programs",
+            &format!(
+                "Programs ({})",
+                array_len(Some(game), &["runner", "rig", "program"])
+            ),
             "none",
             &["runner", "rig", "program"],
             CardLayout::Grid,
@@ -1677,7 +1928,10 @@ fn runner_board_sections<'a>(
         ),
         runner_zone_card_group(
             game,
-            "Hardware",
+            &format!(
+                "Hardware ({})",
+                array_len(Some(game), &["runner", "rig", "hardware"])
+            ),
             "none",
             &["runner", "rig", "hardware"],
             CardLayout::Grid,
@@ -1685,7 +1939,10 @@ fn runner_board_sections<'a>(
         ),
         runner_zone_card_group(
             game,
-            "Resources",
+            &format!(
+                "Resources ({})",
+                array_len(Some(game), &["runner", "rig", "resource"])
+            ),
             "none",
             &["runner", "rig", "resource"],
             CardLayout::Grid,
@@ -1695,7 +1952,10 @@ fn runner_board_sections<'a>(
 
     let facedown = runner_zone_card_group(
         game,
-        "Facedown",
+        &format!(
+            "Facedown ({})",
+            array_len(Some(game), &["runner", "rig", "facedown"])
+        ),
         "none",
         &["runner", "rig", "facedown"],
         CardLayout::Grid,
@@ -1707,29 +1967,64 @@ fn runner_board_sections<'a>(
 
     RunnerBoardSections {
         scored,
-        archives,
+        heap,
         grip,
+        stack,
         rows,
     }
 }
 
 fn runner_grip_group<'a>(game: &'a Value, next_card: &mut usize) -> CardGroup<'a> {
     let grip_count = zone_count(game, "runner", "hand", "hand-count");
-    let mut cards = Vec::new();
-    if let Some(grip) = field(game, &["runner", "hand"]).and_then(Value::as_array) {
-        for card in grip {
-            cards.push(board_card("runner", "Grip", card, next_card));
-        }
+    let mut cards = Vec::with_capacity(grip_count);
+    for _ in 0..grip_count {
+        cards.push(hidden_board_card("runner", "Grip", next_card));
     }
 
     CardGroup {
         label: format!("Grip ({grip_count})"),
         empty: format!("{grip_count} hidden"),
-        hidden_count: grip_count.saturating_sub(cards.len()),
+        hidden_count: 0,
         cards,
         layout: CardLayout::List,
         visibility: CardGroupVisibility::Always,
     }
+}
+
+fn runner_stack_group<'a>(game: &'a Value, next_card: &mut usize) -> CardGroup<'a> {
+    let stack_count = zone_count(game, "runner", "deck", "deck-count");
+    let mut cards = Vec::new();
+    if let Some(stack) = field(game, &["runner", "deck"]).and_then(Value::as_array) {
+        for card in stack {
+            cards.push(board_card("runner", "Stack", card, next_card));
+        }
+    }
+
+    CardGroup {
+        label: format!("Stack ({stack_count})"),
+        empty: "empty".to_string(),
+        hidden_count: stack_count.saturating_sub(cards.len()),
+        cards,
+        layout: CardLayout::List,
+        visibility: CardGroupVisibility::Always,
+    }
+}
+
+fn runner_heap_group<'a>(game: &'a Value, next_card: &mut usize) -> CardGroup<'a> {
+    let heap_count = array_len(Some(game), &["runner", "discard"]);
+    let cards = field(game, &["runner", "discard"])
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    card_group(
+        &format!("Heap ({heap_count})"),
+        "empty",
+        "runner",
+        "Heap",
+        cards.iter().rev(),
+        next_card,
+        CardLayout::List,
+    )
 }
 
 fn runner_zone_card_group<'a>(
@@ -1814,6 +2109,7 @@ fn corp_server_columns<'a>(game: &'a Value, next_card: &mut usize) -> Vec<Server
                 central_server_name(name),
                 servers.and_then(|servers| servers.get(name)),
                 central_extra_cards(game, name),
+                central_hidden_card_count(game, name),
                 central_root_empty_text(game, name),
                 next_card,
             )
@@ -1843,6 +2139,7 @@ fn corp_server_columns<'a>(game: &'a Value, next_card: &mut usize) -> Vec<Server
                 &label,
                 Some(server),
                 None,
+                0,
                 "[empty]",
                 next_card,
             ));
@@ -1857,18 +2154,23 @@ fn server_column<'a>(
     zone_label: &str,
     server: Option<&'a Value>,
     extra_cards: Option<&'a Vec<Value>>,
+    hidden_extra_count: usize,
     root_empty: &str,
     next_card: &mut usize,
 ) -> ServerColumn<'a> {
     let mut groups = Vec::new();
+
+    if zone_label == "HQ" && hidden_extra_count > 0 {
+        groups.push(corp_hq_hand_group(hidden_extra_count, next_card));
+    }
 
     let root_cards = server
         .and_then(|server| server.get("content"))
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    if !root_cards.is_empty() || !root_empty.is_empty() {
-        groups.push(card_group(
+    if zone_label != "HQ" && (!root_cards.is_empty() || !root_empty.is_empty()) {
+        groups.push(collapsed_card_group(
             "",
             root_empty,
             "corp",
@@ -1879,18 +2181,35 @@ fn server_column<'a>(
         ));
     }
 
+    if zone_label == "Archives"
+        && let Some(extra_cards) = extra_cards
+        && !extra_cards.is_empty()
+    {
+        groups.push(card_group(
+            "",
+            "hidden",
+            "corp",
+            zone_label,
+            extra_cards.iter(),
+            next_card,
+            CardLayout::Archives,
+        ));
+    }
+
     let mut ice_cards = Vec::new();
     if let Some(ices) = server
         .and_then(|server| server.get("ices"))
         .and_then(Value::as_array)
     {
         for ice in ices {
-            ice_cards.push(board_card(
+            push_board_card_tree(
                 "corp",
                 &format!("{zone_label} ICE"),
                 ice,
                 next_card,
-            ));
+                0,
+                &mut ice_cards,
+            );
         }
     }
     groups.push(CardGroup {
@@ -1902,34 +2221,49 @@ fn server_column<'a>(
         visibility: CardGroupVisibility::Always,
     });
 
-    if let Some(extra_cards) = extra_cards
+    if zone_label == "HQ" && !root_cards.is_empty() {
+        groups.push(collapsed_card_group(
+            "",
+            root_empty,
+            "corp",
+            &format!("{zone_label} root"),
+            root_cards.iter(),
+            next_card,
+            CardLayout::Grid,
+        ));
+    }
+
+    if zone_label != "HQ"
+        && zone_label != "Archives"
+        && let Some(extra_cards) = extra_cards
         && !extra_cards.is_empty()
     {
-        let group = if zone_label == "Archives" {
-            collapsed_card_group(
-                "",
-                "hidden",
-                "corp",
-                zone_label,
-                extra_cards.iter(),
-                next_card,
-                CardLayout::Grid,
-            )
-        } else {
-            card_group(
-                "",
-                "hidden",
-                "corp",
-                zone_label,
-                extra_cards.iter(),
-                next_card,
-                CardLayout::Grid,
-            )
-        };
-        groups.push(group);
+        groups.push(card_group(
+            "",
+            "hidden",
+            "corp",
+            zone_label,
+            extra_cards.iter(),
+            next_card,
+            CardLayout::Grid,
+        ));
     }
 
     ServerColumn { label, groups }
+}
+
+fn corp_hq_hand_group<'a>(hidden_count: usize, next_card: &mut usize) -> CardGroup<'a> {
+    let cards = (0..hidden_count)
+        .map(|_| hidden_board_card("corp", "HQ", next_card))
+        .collect();
+    CardGroup {
+        label: String::new(),
+        empty: "empty".to_string(),
+        cards,
+        hidden_count: 0,
+        layout: CardLayout::HiddenHand,
+        visibility: CardGroupVisibility::Always,
+    }
 }
 
 fn collapsed_card_group<'a, I>(
@@ -1962,13 +2296,14 @@ fn card_group<'a, I>(
 where
     I: IntoIterator<Item = &'a Value>,
 {
+    let mut card_items = Vec::new();
+    for card in cards {
+        push_board_card_tree(side, zone, card, next_card, 0, &mut card_items);
+    }
     CardGroup {
         label: label.to_string(),
         empty: empty.to_string(),
-        cards: cards
-            .into_iter()
-            .map(|card| board_card(side, zone, card, next_card))
-            .collect(),
+        cards: card_items,
         hidden_count: 0,
         layout,
         visibility: CardGroupVisibility::Always,
@@ -1976,13 +2311,65 @@ where
 }
 
 fn board_card<'a>(side: &str, zone: &str, card: &'a Value, next_card: &mut usize) -> BoardCard<'a> {
+    board_card_with_depth(side, zone, card, next_card, 0)
+}
+
+fn board_card_with_depth<'a>(
+    side: &str,
+    zone: &str,
+    card: &'a Value,
+    next_card: &mut usize,
+    attachment_depth: usize,
+) -> BoardCard<'a> {
     let index = *next_card;
     *next_card += 1;
     BoardCard {
         index,
         side: side.to_string(),
         zone: zone.to_string(),
+        card: Some(card),
+        attachment_depth,
+    }
+}
+
+fn hidden_board_card<'a>(side: &str, zone: &str, next_card: &mut usize) -> BoardCard<'a> {
+    let index = *next_card;
+    *next_card += 1;
+    BoardCard {
+        index,
+        side: side.to_string(),
+        zone: zone.to_string(),
+        card: None,
+        attachment_depth: 0,
+    }
+}
+
+fn push_board_card_tree<'a>(
+    side: &str,
+    zone: &str,
+    card: &'a Value,
+    next_card: &mut usize,
+    attachment_depth: usize,
+    cards: &mut Vec<BoardCard<'a>>,
+) {
+    cards.push(board_card_with_depth(
+        side,
+        zone,
         card,
+        next_card,
+        attachment_depth,
+    ));
+    if let Some(hosted) = card.get("hosted").and_then(Value::as_array) {
+        for hosted_card in hosted {
+            push_board_card_tree(
+                side,
+                zone,
+                hosted_card,
+                next_card,
+                attachment_depth + 1,
+                cards,
+            );
+        }
     }
 }
 
@@ -2025,8 +2412,12 @@ fn hand_lines(game: &Value, width: u16, max_lines: usize) -> Vec<Line<'static>> 
     card_grid_lines(cards, width as usize, max_lines)
 }
 
-const MINI_CARD_MAX_WIDTH: usize = 16;
+const MINI_CARD_MAX_WIDTH: usize = 18;
 const MINI_CARD_HEIGHT: usize = 5;
+const STACK_CARD_HEIGHT: usize = 3;
+const STACK_CARD_VISIBLE_TARGET: usize = 6;
+const HIDDEN_HAND_GLYPH: &str = "▣";
+const ARCHIVE_HIDDEN_GLYPH: &str = "■";
 const SERVER_COLUMN_WIDTH: u16 = MINI_CARD_MAX_WIDTH as u16 + 2;
 const RUNNER_LIST_COLUMN_WIDTH: u16 = MINI_CARD_MAX_WIDTH as u16 + 2;
 const DECK_ITEM_HEIGHT: usize = 2;
@@ -2042,31 +2433,17 @@ fn card_grid_lines(cards: &[Value], width: usize, max_lines: usize) -> Vec<Line<
     let card_width = mini_card_width(width);
     let per_row = cards_per_row(width);
     let max_rows = (max_lines / MINI_CARD_HEIGHT).max(1);
-    let capacity = (per_row * max_rows).min(cards.len());
+    let window = CardWindow::grid(cards.len(), per_row, max_rows, None);
     let mut lines = Vec::new();
 
-    for chunk in cards[..capacity].chunks(per_row) {
+    for chunk in cards[window.range()].chunks(per_row) {
         let cards = chunk
             .iter()
             .map(|card| mini_card(card, card_width, false))
             .collect::<Vec<_>>();
-        for line_idx in 0..MINI_CARD_HEIGHT {
-            lines.push(Line::from(
-                cards
-                    .iter()
-                    .map(|card| card[line_idx].clone())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ));
-        }
+        append_mini_card_row_lines(&mut lines, &cards);
     }
 
-    if cards.len() > capacity && lines.len() < max_lines {
-        lines.push(Line::from(format!(
-            "+ {} more cards",
-            cards.len() - capacity
-        )));
-    }
     lines
 }
 
@@ -2083,7 +2460,7 @@ fn card_tile_grid_lines(
     if max_lines < MINI_CARD_HEIGHT || width < 16 {
         let visible = 4.min(cards.len()).min(width.div_ceil(4).max(1));
         let item_width = compact_card_item_width(width, visible);
-        let start = scroll_start(
+        let window = CardWindow::list(
             cards.len(),
             visible,
             selected_position(cards, selected_card),
@@ -2091,8 +2468,8 @@ fn card_tile_grid_lines(
         return vec![Line::from(
             cards
                 .iter()
-                .skip(start)
-                .take(visible)
+                .skip(window.start)
+                .take(window.len())
                 .map(|card| compact_board_card_label(card, item_width, card.index == selected_card))
                 .collect::<Vec<_>>()
                 .join(" | "),
@@ -2102,38 +2479,22 @@ fn card_tile_grid_lines(
     let card_width = mini_card_width(width);
     let per_row = cards_per_row(width);
     let max_rows = (max_lines / MINI_CARD_HEIGHT).max(1);
-    let capacity = (per_row * max_rows).min(cards.len());
-    let start = grid_start_index(
+    let window = CardWindow::grid(
         cards.len(),
         per_row,
         max_rows,
         selected_position(cards, selected_card),
     );
-    let end = (start + capacity).min(cards.len());
     let mut lines = Vec::new();
 
-    for chunk in cards[start..end].chunks(per_row) {
+    for chunk in cards[window.range()].chunks(per_row) {
         let rendered = chunk
             .iter()
-            .map(|card| mini_card(card.card, card_width, card.index == selected_card))
+            .map(|card| board_card_mini_lines(card, card_width, card.index == selected_card))
             .collect::<Vec<_>>();
-        for line_idx in 0..MINI_CARD_HEIGHT {
-            lines.push(Line::from(
-                rendered
-                    .iter()
-                    .map(|card| card[line_idx].clone())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ));
-        }
+        append_mini_card_row_lines(&mut lines, &rendered);
     }
 
-    if (start > 0 || cards.len() > end) && lines.len() < max_lines {
-        lines.push(Line::from(format!(
-            "+ {} more cards",
-            start + cards.len().saturating_sub(end)
-        )));
-    }
     lines
 }
 
@@ -2147,8 +2508,7 @@ fn card_tile_list_lines(
 ) -> Vec<Line<'static>> {
     if cards.is_empty() {
         if hidden_count > 0 {
-            let visible = hidden_count.min(max_lines);
-            let mut lines = (0..visible)
+            return (0..hidden_count.min(max_lines))
                 .map(|_| {
                     Line::from(format!(
                         "  {}",
@@ -2156,29 +2516,21 @@ fn card_tile_list_lines(
                     ))
                 })
                 .collect::<Vec<_>>();
-            if hidden_count > visible && lines.len() < max_lines {
-                lines.push(Line::from(format!("+ {} more", hidden_count - visible)));
-            }
-            return lines;
         }
         return vec![Line::from(empty.to_string())];
     }
 
-    let visible = if cards.len() > max_lines && max_lines > 1 {
-        max_lines - 1
-    } else {
-        max_lines
-    };
-    let start = scroll_start(
+    let visible = max_lines;
+    let window = CardWindow::list(
         cards.len(),
         visible,
         selected_position(cards, selected_card),
     );
     let item_width = width.saturating_sub(2).max(1);
-    let mut lines = cards
+    cards
         .iter()
-        .skip(start)
-        .take(visible)
+        .skip(window.start)
+        .take(window.len())
         .map(|card| {
             let selected = card.index == selected_card;
             let marker = if selected { "> " } else { "  " };
@@ -2189,19 +2541,112 @@ fn card_tile_list_lines(
             };
             Line::from(vec![
                 Span::raw(marker),
-                Span::styled(marquee_card_label(card.card, item_width), style),
+                Span::styled(board_card_label(card, item_width), style),
             ])
         })
-        .collect::<Vec<_>>();
+        .collect::<Vec<_>>()
+}
 
-    let end = start + lines.len();
-    if (start > 0 || cards.len() > end) && lines.len() < max_lines {
-        lines.push(Line::from(format!(
-            "+ {} more",
-            start + cards.len().saturating_sub(end)
-        )));
+fn archive_card_lines(
+    cards: &[BoardCard<'_>],
+    width: usize,
+    max_lines: usize,
+    selected_card: usize,
+    empty: &str,
+) -> Vec<Line<'static>> {
+    if cards.is_empty() {
+        return vec![Line::from(empty.to_string())];
     }
+
+    let window = CardWindow::list(
+        cards.len(),
+        max_lines.max(1),
+        selected_position(cards, selected_card),
+    );
+    let card_width = mini_card_width(width);
+    let mut lines = Vec::new();
+
+    for card in cards.iter().skip(window.start).take(window.len()) {
+        if archive_card_is_revealed(card)
+            && width >= 16
+            && lines.len() + MINI_CARD_HEIGHT <= max_lines
+        {
+            let rendered = board_card_mini_lines(card, card_width, card.index == selected_card);
+            lines.extend(rendered.into_iter().map(Line::from));
+        } else if lines.len() < max_lines {
+            lines.push(archive_hidden_card_line(card, width, selected_card));
+        } else {
+            break;
+        }
+    }
+
     lines
+}
+
+fn archive_card_is_revealed(card: &BoardCard<'_>) -> bool {
+    card.card.is_some_and(|card| !card_title_is_hidden(card))
+}
+
+fn archive_hidden_card_line(
+    card: &BoardCard<'_>,
+    width: usize,
+    selected_card: usize,
+) -> Line<'static> {
+    let selected = card.index == selected_card;
+    let style = if selected {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+    let indent = card_attachment_indent(card).min(width.saturating_sub(1));
+    Line::from(vec![
+        Span::raw(" ".repeat(indent)),
+        Span::styled(ARCHIVE_HIDDEN_GLYPH.to_string(), style),
+    ])
+}
+
+fn hidden_hand_lines(
+    cards: &[BoardCard<'_>],
+    width: usize,
+    max_lines: usize,
+    selected_card: usize,
+    empty: &str,
+) -> Vec<Line<'static>> {
+    if cards.is_empty() {
+        return vec![Line::from(empty.to_string())];
+    }
+
+    let per_row = width.max(1);
+    let max_rows = max_lines.max(1);
+    let window = CardWindow::grid(
+        cards.len(),
+        per_row,
+        max_rows,
+        selected_position(cards, selected_card),
+    );
+
+    cards[window.range()]
+        .chunks(per_row)
+        .map(|chunk| {
+            Line::from(
+                chunk
+                    .iter()
+                    .map(|card| {
+                        let style = if card.index == selected_card {
+                            Style::default().add_modifier(Modifier::REVERSED)
+                        } else {
+                            Style::default()
+                        };
+                        Span::styled(HIDDEN_HAND_GLYPH.to_string(), style)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect()
+}
+
+fn card_attachment_indent(card: &BoardCard<'_>) -> usize {
+    card.attachment_depth.saturating_mul(2)
 }
 
 fn compact_card_item_width(width: usize, items: usize) -> usize {
@@ -2215,15 +2660,23 @@ fn compact_card_item_width(width: usize, items: usize) -> usize {
 
 fn compact_board_card_label(card: &BoardCard<'_>, width: usize, selected: bool) -> String {
     let marker = if selected { "> " } else { "" };
-    let marker_width = marker.chars().count();
-    if width <= marker_width {
+    let indent = card_attachment_indent(card);
+    let prefix_width = marker.chars().count() + indent;
+    if width <= prefix_width {
         return truncate_text(marker, width);
     }
 
     format!(
-        "{marker}{}",
-        marquee_card_label(card.card, width - marker_width)
+        "{marker}{}{}",
+        " ".repeat(indent),
+        board_card_label(card, width - prefix_width)
     )
+}
+
+fn board_card_label(card: &BoardCard<'_>, width: usize) -> String {
+    card.card
+        .map(|card| marquee_card_label(card, width))
+        .unwrap_or_else(|| marquee_text("[hidden]", width))
 }
 
 fn marquee_card_label(card: &Value, width: usize) -> String {
@@ -2240,52 +2693,78 @@ fn card_tile_stack_lines(
     if cards.is_empty() {
         return vec![Line::from(empty.to_string())];
     }
-    if max_lines < MINI_CARD_HEIGHT || width < 16 {
-        let label_width = width.saturating_sub(2).max(1);
-        return cards
-            .iter()
-            .take(max_lines.max(1))
-            .map(|card| {
-                Line::from(compact_board_card_label(
-                    card,
-                    label_width,
-                    card.index == selected_card,
-                ))
-            })
-            .collect();
-    }
-
-    let card_width = mini_card_width(width);
-    let visible = (max_lines / MINI_CARD_HEIGHT).max(1).min(cards.len());
-    let start = scroll_start(
+    let visible = stacked_card_capacity(max_lines).min(cards.len());
+    let window = CardWindow::list(
         cards.len(),
         visible,
         selected_position(cards, selected_card),
     );
     let mut lines = Vec::new();
-    let mut rendered_count = 0;
-    for card in cards.iter().skip(start) {
-        if lines.len() + MINI_CARD_HEIGHT > max_lines {
+    for card in cards.iter().skip(window.start).take(window.len()) {
+        let rendered = stack_card_lines(card, width, card.index == selected_card);
+        if lines.len() + rendered.len() > max_lines {
             break;
         }
-        for line in mini_card(card.card, card_width, card.index == selected_card) {
-            lines.push(Line::from(line));
-        }
-        rendered_count += 1;
-    }
-
-    let end = start + rendered_count;
-    if (start > 0 || cards.len() > end) && lines.len() < max_lines {
-        lines.push(Line::from(format!(
-            "+ {} more ICE",
-            start + cards.len().saturating_sub(end)
-        )));
+        lines.extend(rendered.into_iter().map(Line::from));
     }
     lines
 }
 
+fn stacked_card_capacity(max_lines: usize) -> usize {
+    (max_lines / STACK_CARD_HEIGHT)
+        .max(1)
+        .min(STACK_CARD_VISIBLE_TARGET)
+}
+
 fn selected_position(cards: &[BoardCard<'_>], selected_card: usize) -> Option<usize> {
     cards.iter().position(|card| card.index == selected_card)
+}
+
+#[derive(Clone, Copy)]
+struct CardWindow {
+    start: usize,
+    end: usize,
+}
+
+impl CardWindow {
+    fn list(len: usize, visible: usize, selected: Option<usize>) -> Self {
+        let visible = visible.min(len);
+        let start = scroll_start(len, visible, selected);
+        Self {
+            start,
+            end: (start + visible).min(len),
+        }
+    }
+
+    fn grid(len: usize, per_row: usize, max_rows: usize, selected: Option<usize>) -> Self {
+        let capacity = per_row.saturating_mul(max_rows);
+        let visible = capacity.min(len);
+        let start = grid_start_index(len, per_row, max_rows, selected);
+        Self {
+            start,
+            end: (start + visible).min(len),
+        }
+    }
+
+    fn len(self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    fn range(self) -> std::ops::Range<usize> {
+        self.start..self.end
+    }
+}
+
+fn append_mini_card_row_lines(lines: &mut Vec<Line<'static>>, cards: &[Vec<String>]) {
+    for line_idx in 0..MINI_CARD_HEIGHT {
+        lines.push(Line::from(
+            cards
+                .iter()
+                .map(|card| card[line_idx].clone())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ));
+    }
 }
 
 fn scroll_start(len: usize, visible: usize, selected: Option<usize>) -> usize {
@@ -2337,6 +2816,68 @@ fn mini_card(card: &Value, width: usize, selected: bool) -> Vec<String> {
         format!("{vertical}{}{vertical}", fit_title_cell(&title, inner)),
         format!("{vertical}{}{vertical}", fit_cell(&type_line, inner)),
         format!("{vertical}{}{vertical}", fit_cell(&stats, inner)),
+        format!("{bottom_left}{}{bottom_right}", horizontal.repeat(inner)),
+    ]
+}
+
+fn stack_card_lines(card: &BoardCard<'_>, width: usize, selected: bool) -> Vec<String> {
+    let indent = card_attachment_indent(card).min(width.saturating_sub(2));
+    let card_width = width.saturating_sub(indent).max(2);
+    let inner = card_width.saturating_sub(2);
+    let prefix = " ".repeat(indent);
+    let (top_left, top_right, horizontal, vertical) = if selected {
+        ("╔", "╗", "═", "║")
+    } else {
+        ("┌", "┐", "─", "│")
+    };
+    let (title, stats) = match card.card {
+        Some(card) => (card_label_title(card), mini_card_stats(card)),
+        None => ("[hidden]".to_string(), String::new()),
+    };
+
+    vec![
+        format!("{prefix}{top_left}{}{top_right}", horizontal.repeat(inner)),
+        format!(
+            "{prefix}{vertical}{}{vertical}",
+            fit_title_cell(&title, inner)
+        ),
+        format!("{prefix}{vertical}{}{vertical}", fit_cell(&stats, inner)),
+    ]
+}
+
+fn board_card_mini_lines(card: &BoardCard<'_>, width: usize, selected: bool) -> Vec<String> {
+    let indent = card_attachment_indent(card).min(width.saturating_sub(2));
+    let card_width = width.saturating_sub(indent).max(2);
+    let prefix = " ".repeat(indent);
+    let lines = match card.card {
+        Some(card) => mini_card(card, card_width, selected),
+        None => hidden_mini_card(card_width, selected),
+    };
+    if indent == 0 {
+        lines
+    } else {
+        lines
+            .into_iter()
+            .map(|line| format!("{prefix}{}", truncate_text(&line, card_width)))
+            .collect()
+    }
+}
+
+fn hidden_mini_card(width: usize, selected: bool) -> Vec<String> {
+    let inner = width.saturating_sub(2);
+    let (top_left, top_right, bottom_left, bottom_right, horizontal, vertical) = if selected {
+        ("╔", "╗", "╚", "╝", "═", "║")
+    } else {
+        ("┌", "┐", "└", "┘", "─", "│")
+    };
+    vec![
+        format!("{top_left}{}{top_right}", horizontal.repeat(inner)),
+        format!(
+            "{vertical}{}{vertical}",
+            fit_centered_cell("[hidden]", inner)
+        ),
+        format!("{vertical}{}{vertical}", fit_cell("", inner)),
+        format!("{vertical}{}{vertical}", fit_cell("", inner)),
         format!("{bottom_left}{}{bottom_right}", horizontal.repeat(inner)),
     ]
 }
@@ -2459,7 +3000,16 @@ fn selected_card_lines(selected: Option<&BoardCard<'_>>, model: &Model) -> Vec<L
     let Some(selected) = selected else {
         return vec![Line::from("No visible card selected")];
     };
-    let card = selected.card;
+    let Some(card) = selected.card else {
+        return vec![
+            Line::from(Span::styled(
+                "[hidden]",
+                Style::default().add_modifier(Modifier::REVERSED),
+            )),
+            Line::from(format!("{}  {}", side_name(&selected.side), selected.zone)),
+            Line::from("Hidden card"),
+        ];
+    };
     let definition = model.card_definition_for(card);
     let mut lines = vec![
         Line::from(Span::styled(
@@ -2576,7 +3126,7 @@ fn render_prompt_log_panel(frame: &mut Frame, area: Rect, model: &Model, game: &
     let prompts = prompt_lines(game);
     if area.height < 8 {
         let mut lines = prompts;
-        lines.extend(log_lines(game, 5));
+        lines.extend(log_lines(game, 5, model.log_scroll));
         lines.push(input_line(model, area.width.saturating_sub(2) as usize));
         frame.render_widget(
             Paragraph::new(lines)
@@ -2614,7 +3164,8 @@ fn render_prompt_log_panel(frame: &mut Frame, area: Rect, model: &Model, game: &
         chunks[0],
     );
     frame.render_widget(
-        Paragraph::new(log_lines(game, chunks[1].height as usize)).wrap(Wrap { trim: false }),
+        Paragraph::new(log_lines(game, chunks[1].height as usize, model.log_scroll))
+            .wrap(Wrap { trim: false }),
         chunks[1],
     );
 }
@@ -2642,7 +3193,13 @@ fn render_input_panel(frame: &mut Frame, area: Rect, model: &Model) {
 }
 
 fn input_line(model: &Model, width: usize) -> Line<'static> {
-    let prefix = if model.input_active { "> " } else { "  " };
+    let prefix = if model.input_active && model.manual_action_active {
+        "! "
+    } else if model.input_active {
+        "> "
+    } else {
+        "  "
+    };
     let text = if model.chat_input.is_empty() {
         String::new()
     } else {
@@ -2716,12 +3273,12 @@ fn prompt_choice_label(choice: &Value) -> String {
         .unwrap_or_else(|| compact_value(choice))
 }
 
-fn log_lines(game: &Value, max: usize) -> Vec<Line<'static>> {
+fn log_lines(game: &Value, max: usize, scroll: usize) -> Vec<Line<'static>> {
     let Some(log) = game.get("log").and_then(Value::as_array) else {
         return vec![Line::from("No log entries")];
     };
     let mut lines = Vec::new();
-    for entry in log.iter().rev().take(max).rev() {
+    for entry in log.iter().rev().skip(scroll).take(max).rev() {
         let text = field_str(Some(entry), &["text"]).unwrap_or("");
         if text.is_empty() {
             continue;
@@ -2801,6 +3358,13 @@ fn central_extra_cards<'a>(game: &'a Value, name: &str) -> Option<&'a Vec<Value>
         "hq" => field(game, &["corp", "hand"]).and_then(Value::as_array),
         "archives" => field(game, &["corp", "discard"]).and_then(Value::as_array),
         _ => None,
+    }
+}
+
+fn central_hidden_card_count(game: &Value, name: &str) -> usize {
+    match name {
+        "hq" => zone_count(game, "corp", "hand", "hand-count"),
+        _ => 0,
     }
 }
 
